@@ -17,6 +17,7 @@ import gc
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Dict
@@ -96,6 +97,10 @@ class LiberoEvalRunner(BaseEvalRunner):
             Default is 50.
         task_ids (list): Optional task id or task id list to evaluate.
             When ``None``, all tasks in the suite are evaluated.
+        resume_run_dir (str): Optional path to a failed evaluation run.
+            Completed task/trial results are recovered from its flushed rank
+            logs, only unfinished episodes are scheduled, and the final
+            summary is written back into the same run directory.
         num_steps_wait (int): Number of steps to wait before
             starting evaluation.
             Default is 10.
@@ -186,6 +191,45 @@ class LiberoEvalRunner(BaseEvalRunner):
                             world_size: int) -> list:
         """Task ids handled by ``rank`` under task-level sharding."""
         return list(task_ids)[rank::world_size]
+
+    @staticmethod
+    def _load_completed_episode_results(run_dir: str) -> dict:
+        """Recover flushed ``(task_id, trial_id) -> success`` results.
+
+        Each completed episode is flushed immediately after its ``Success``
+        line. An episode interrupted by a worker crash therefore has no
+        matching success line and is intentionally scheduled again.
+        """
+        run_path = Path(run_dir).expanduser().resolve()
+        if not run_path.is_dir():
+            raise FileNotFoundError(
+                f'LIBERO resume run directory does not exist: {run_path}')
+
+        episode_pattern = re.compile(
+            r'^Evaluating Task (\d+), Trial (\d+)\s*$')
+        success_pattern = re.compile(r'^Success: (True|False)\s*$')
+        results = {}
+        for log_path in sorted(run_path.glob('*.txt')):
+            pending_episode = None
+            with open(log_path, 'r', encoding='utf-8') as log_file:
+                for line in log_file:
+                    episode_match = episode_pattern.match(line)
+                    if episode_match is not None:
+                        pending_episode = tuple(
+                            int(value) for value in episode_match.groups())
+                        continue
+                    success_match = success_pattern.match(line)
+                    if success_match is None or pending_episode is None:
+                        continue
+                    success = success_match.group(1) == 'True'
+                    previous = results.get(pending_episode)
+                    if previous is not None and previous != success:
+                        raise ValueError(
+                            'Conflicting completed results for task/trial '
+                            f'{pending_episode} in {run_path}.')
+                    results[pending_episode] = success
+                    pending_episode = None
+        return results
 
     @staticmethod
     def _resolve_task_ids(num_tasks: int, task_ids=None) -> list:
@@ -423,6 +467,7 @@ class LiberoEvalRunner(BaseEvalRunner):
                  resize_size: int = 224,
                  num_trials_per_task: int = 50,
                  task_ids=None,
+                 resume_run_dir: str = None,
                  num_steps_wait: int = 10,
                  num_inference_steps: int = None,
                  max_steps: int = None,
@@ -520,6 +565,9 @@ class LiberoEvalRunner(BaseEvalRunner):
         self.resize_size = resize_size
         self.num_trials_per_task = num_trials_per_task
         self.task_ids = task_ids
+        self.resume_run_dir = (
+            str(Path(resume_run_dir).expanduser().resolve())
+            if resume_run_dir is not None else None)
         self.num_steps_wait = num_steps_wait
         self.num_inference_steps = num_inference_steps
         self.max_steps = max_steps
@@ -630,13 +678,42 @@ class LiberoEvalRunner(BaseEvalRunner):
             f'Using mixed precision dtype: {self.mixed_precision_dtype}')
         rank = overwatch.rank()
         world_size = overwatch.world_size()
-        local_episodes = self._build_local_episode_schedule(
-            num_tasks,
-            self.num_trials_per_task,
-            rank,
-            world_size,
-            self.eval_shard_strategy,
-            task_ids=task_ids)
+        target_episodes = self._build_global_episodes(num_tasks,
+                                                      self.num_trials_per_task,
+                                                      task_ids)
+        completed_results = {}
+        if self.resume_run_dir is not None:
+            if self.eval_shard_strategy != 'episode':
+                raise ValueError('resume_run_dir currently requires '
+                                 'eval_shard_strategy=episode.')
+            recovered_results = self._load_completed_episode_results(
+                self.resume_run_dir)
+            target_episode_set = set(target_episodes)
+            for (task_id, trial_id), success in recovered_results.items():
+                episode_id = task_id * self.num_trials_per_task + trial_id
+                if (task_id not in task_ids or trial_id < 0
+                        or trial_id >= self.num_trials_per_task
+                        or episode_id not in target_episode_set):
+                    continue
+                completed_results[episode_id] = success
+            remaining_episodes = [
+                episode_id for episode_id in target_episodes
+                if episode_id not in completed_results
+            ]
+            local_episodes = self._get_local_episodes(remaining_episodes, rank,
+                                                      world_size)
+            overwatch.info(
+                f'Resuming {self.resume_run_dir}: recovered '
+                f'{len(completed_results)}/{len(target_episodes)} completed '
+                f'episodes; {len(remaining_episodes)} remain.')
+        else:
+            local_episodes = self._build_local_episode_schedule(
+                num_tasks,
+                self.num_trials_per_task,
+                rank,
+                world_size,
+                self.eval_shard_strategy,
+                task_ids=task_ids)
         # Use a single run timestamp shared across ranks so every rank writes
         # into the same per-run directory. Broadcasting from rank 0 also avoids
         # the previous collision where ranks landing in the same wall-clock
@@ -656,19 +733,25 @@ class LiberoEvalRunner(BaseEvalRunner):
         output_root = self.output_dir
         if output_root is None:
             output_root = self.result_output_dir
-        self.run_dir = self._build_run_dir(
-            self.ckpt_path,
-            run_id,
-            output_dir=output_root,
-            inference_tag=self.model_family)
+        if self.resume_run_dir is not None:
+            self.run_dir = self.resume_run_dir
+        else:
+            self.run_dir = self._build_run_dir(
+                self.ckpt_path,
+                run_id,
+                output_dir=output_root,
+                inference_tag=self.model_family)
         os.makedirs(self.run_dir, exist_ok=True)
-        progress_dir = os.path.join(self.run_dir, 'rank_progress')
-        total_eval_episodes = len(
-            self._build_global_episodes(num_tasks, self.num_trials_per_task,
-                                        task_ids))
-        local_log_filepath = self._build_log_file_path(self.ckpt_path, run_id,
-                                                       rank, output_root,
-                                                       self.model_family)
+        progress_dir = os.path.join(
+            self.run_dir, f'resume_progress_{run_timestamp}'
+            if self.resume_run_dir is not None else 'rank_progress')
+        total_eval_episodes = len(target_episodes)
+        if self.resume_run_dir is not None:
+            local_log_filepath = os.path.join(
+                self.run_dir, f'resume-{run_timestamp}-rank{rank}.txt')
+        else:
+            local_log_filepath = self._build_log_file_path(
+                self.ckpt_path, run_id, rank, output_root, self.model_family)
         log_file = open(local_log_filepath, 'w')
         total_episodes, total_successes = torch.zeros(
             1, device=torch.cuda.current_device()), torch.zeros(
@@ -688,6 +771,7 @@ class LiberoEvalRunner(BaseEvalRunner):
         if rank == 0:
             pbar = tqdm.tqdm(
                 total=total_eval_episodes,
+                initial=len(completed_results),
                 desc='Evaluation global',
                 dynamic_ncols=True)
         else:
@@ -707,6 +791,17 @@ class LiberoEvalRunner(BaseEvalRunner):
                                         device=cuda_dev)
         # Wall-clock start time of the first trial each rank runs per task.
         task_start_times = [float('inf')] * num_tasks
+        # Seed prior results on rank 0 only so the final all-reduce merges them
+        # exactly once with newly completed episodes from every rank.
+        if rank == 0:
+            total_episodes += len(completed_results)
+            for episode_id, success in completed_results.items():
+                task_id = episode_id // self.num_trials_per_task
+                trial_id = episode_id % self.num_trials_per_task
+                total_successes += int(success)
+                task_successes[task_id] += float(success)
+                task_episodes[task_id] += 1.0
+                trial_success_grid[task_id, trial_id] = float(success)
         max_steps = self._get_max_steps(self.task_suite_name, self.max_steps)
         rank_episode_count = 0
         rank_success_count = 0
@@ -871,8 +966,12 @@ class LiberoEvalRunner(BaseEvalRunner):
                 display_success_count = rank_success_count
                 display_success_rate = rank_success_rate
                 if rank == 0 and pbar is not None:
-                    display_episode_count, display_success_count = \
+                    new_episode_count, new_success_count = \
                         self._read_rank_progress(progress_dir)
+                    display_episode_count = (
+                        len(completed_results) + new_episode_count)
+                    display_success_count = (
+                        sum(completed_results.values()) + new_success_count)
                     display_success_rate = (
                         display_success_count / max(display_episode_count, 1) *
                         100)

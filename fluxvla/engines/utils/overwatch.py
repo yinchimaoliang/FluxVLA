@@ -25,6 +25,7 @@ import logging
 import logging.config
 import os
 from contextlib import nullcontext
+from datetime import timedelta
 from logging import LoggerAdapter
 from typing import Any, Callable, ClassVar, Dict, MutableMapping, Tuple, Union
 
@@ -109,8 +110,17 @@ class DistributedOverwatch:
             name (str): Logger name (typically module or experiment name).
         """
         from accelerate import PartialState
+        state_kwargs = {}
+        timeout_seconds = os.environ.get(
+            'FLUXVLA_PROCESS_GROUP_TIMEOUT_SECONDS')
+        if timeout_seconds:
+            timeout_seconds = float(timeout_seconds)
+            if timeout_seconds <= 0:
+                raise ValueError(
+                    'FLUXVLA_PROCESS_GROUP_TIMEOUT_SECONDS must be positive.')
+            state_kwargs['timeout'] = timedelta(seconds=timeout_seconds)
         self.logger, self.distributed_state = ContextAdapter(
-            logging.getLogger(name), extra={}), PartialState()
+            logging.getLogger(name), extra={}), PartialState(**state_kwargs)
 
         self.debug = self.logger.debug
         self.info = self.logger.info
